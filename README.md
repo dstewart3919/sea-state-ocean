@@ -51,15 +51,22 @@ Drag upward and the camera sinks smoothly through the surface, past the waterlin
 The same page runs on phones and high-end PCs. Phones get cheaper versions of the same techniques, not a different look, and the quality menu still lets any device pick any level.
 
 - **FFT:** mixed-radix Stockham passes (radix 4, plus one radix-2 pass when needed). That's 8 passes per frame instead of 14–16. Phones run them in half floats, which halves the memory traffic of every pass; the waves come out the same.
+- **Fewer WebGL calls:** a state cache skips program, VAO and texture binds that are already in place, and uniforms whose values haven't changed. Sampler units are set once at link time, and the textures most shaders read each frame (wave maps, caustics, sky) sit on the same unit in every program. A frame went from about 850 calls to about 410, which matters most on phones, where each call costs real CPU time.
+- **Fewer full-screen passes:** atmospheric haze is applied by each surface shader to its own pixels. The composite pass now runs only when the camera is at or under the water, instead of every frame. The sky is drawn after the scenery on the far plane, so its clouds are only computed where they're visible.
 - **Render targets:**
   - Passes that redraw their whole target call `invalidateFramebuffer` first. Phone GPUs render in tiles and would otherwise read the old pixels back from memory; desktop GPUs ignore the hint.
   - The refraction copy and the bloom chain use packed `R11F_G11F_B10F` floats, which is half the traffic of RGBA16F. The scene and composite keep RGBA16F for clean gradients.
 - **Detail where it can be seen:**
+  - The ocean skips its refraction lookups where the water underneath is too deep to see through, and the seabed isn't shaded where the ocean won't sample it.
+  - Ocean tiles are drawn near to far, so water hidden behind nearer waves is rejected before it's shaded.
   - Seen from above, sand deeper than about 25 m gets its average colour instead of noise, because the water hides it.
+  - Rocks and sand only look up the wave height near the surface, or where the sand is shallow.
   - Rock bump noise fades out past 90–170 m.
   - The finest foam layers fade to their average with distance, where they would only shimmer, and aren't computed past that.
   - The boat's waterline is computed per vertex instead of per pixel.
 - **Wake:** low and medium step it at 30 Hz, and phones store it in half floats.
+- **Spray:** the particle simulation and draw switch off a few seconds after the last spray, when the sea is calm and the boat idle. Droplets right at the lens, which would cover much of the screen as faint blobs, fade out.
+- **Texture filtering:** anisotropic filtering of the wave maps follows the quality level: 2× on Low, 4× on Medium, 8× on High, 16× on Ultra.
 - **Upscaling:** when the image is rendered below display resolution (phones, or dynamic resolution kicking in), the final pass applies contrast-adaptive sharpening, AMD CAS-style.
 - **CPU:**
   - The GPU readback buffer avoids Chrome's unused shadow copy, so there are no per-frame copies or warnings.
