@@ -20,7 +20,7 @@ Open `index.html` in any browser with WebGL2 (Chrome, Edge, Firefox, Safari 15+)
 | Mouse wheel | Camera distance |
 | Stick, **Boost**, **Brake** (phone) | Drive with the left thumb, boost or brake with the right |
 
-Pitch the camera up past the hull and it goes under the water, so you can watch the boat from below.
+Drag upward and the camera sinks smoothly through the surface, past the waterline lens, so you can watch the boat from below.
 
 **Above**, **Waterline** and **Underwater** views:
 
@@ -46,13 +46,33 @@ Pitch the camera up past the hull and it goes under the water, so you can watch 
 - **Waterline:** a virtual lens plane sits 0.9 m ahead of the camera. A per-pixel above/below mask drives a meniscus band that refracts and magnifies the image, adds a slight colour split, and leaves droplets on the lens after you surface.
 - **Post:** bloom, ACES tonemapping, auto exposure from an async GPU readback, and dynamic resolution when frames run slow.
 
+## Performance
+
+The same page runs on phones and high-end PCs. Phones get cheaper versions of the same techniques, not a different look, and the quality menu still lets any device pick any level.
+
+- **FFT:** mixed-radix Stockham passes (radix 4, plus one radix-2 pass when needed). That's 8 passes per frame instead of 14–16. Phones run them in half floats, which halves the memory traffic of every pass; the waves come out the same.
+- **Render targets:**
+  - Passes that redraw their whole target call `invalidateFramebuffer` first. Phone GPUs render in tiles and would otherwise read the old pixels back from memory; desktop GPUs ignore the hint.
+  - The refraction copy and the bloom chain use packed `R11F_G11F_B10F` floats, which is half the traffic of RGBA16F. The scene and composite keep RGBA16F for clean gradients.
+- **Detail where it can be seen:**
+  - Seen from above, sand deeper than about 25 m gets its average colour instead of noise, because the water hides it.
+  - Rock bump noise fades out past 90–170 m.
+  - The finest foam layers fade to their average with distance, where they would only shimmer, and aren't computed past that.
+  - The boat's waterline is computed per vertex instead of per pixel.
+- **Wake:** low and medium step it at 30 Hz, and phones store it in half floats.
+- **Upscaling:** when the image is rendered below display resolution (phones, or dynamic resolution kicking in), the final pass applies contrast-adaptive sharpening, AMD CAS-style.
+- **CPU:**
+  - The GPU readback buffer avoids Chrome's unused shadow copy, so there are no per-frame copies or warnings.
+  - There's no forced mid-frame flush.
+- **Profiler:** open the page with `?prof`, for example `index.html?prof`, to see the GPU time of each pass on the device itself. It synchronises after every pass, so frames run slower while it's on; use the numbers to compare passes.
+
 ## Tuning
 
 These constants are in `index.html`:
 
 - `KF`: whitecap amount per Beaufort force.
 - `LC`: cascade tile sizes.
-- `QUAL`: FFT size, mesh density, spray count, light-shaft steps, max pixel ratio, and wake grid size (`wakeN`), cell size (`wakeDx`) and kernel radius (`wakeP`) per quality level.
+- `QUAL`: FFT size, mesh density, spray count, light-shaft steps, max pixel ratio, and wake grid size (`wakeN`), cell size (`wakeDx`), kernel radius (`wakeP`) and step rate (`wakeHz`) per quality level.
 - `BOAT`: jet thrust (`Tmax`), drag (`cFwd`, `cLat`), planing lift (`cLift`, `liftX`) and yaw damping (`cYaw`).
 - `tint` / `sigma` in `computeLight()`: underwater colour and clarity.
 - `LENS` / `uBand`: size of the waterline region and width of the meniscus band.
