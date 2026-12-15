@@ -36,7 +36,7 @@ Drag upward and the camera sinks smoothly through the surface, past the waterlin
 
 ## How it works
 
-- **Waves:** three FFT cascades (500 m, 68 m, 9.4 m tiles). Each uses dual JONSWAP spectra (wind sea + swell) with Donelan-Banner spreading, and wind speed comes from the Beaufort force (U10 = 0.836·B^1.5). A Stockham radix-2 inverse FFT runs in fragment shaders, with 8 real fields packed into 4 complex ones. The two large cascades are rescaled so the realised wave height matches the spectrum.
+- **Waves:** three FFT cascades (500 m, 68 m, 9.4 m tiles). Each uses dual JONSWAP spectra (wind sea + swell) with Donelan-Banner spreading, and wind speed comes from the Beaufort force (U10 = 0.836·B^1.5). A Stockham inverse FFT runs in fragment shaders, with 8 real fields packed into 4 complex ones. The two large cascades are rescaled so the realised wave height matches the spectrum.
 - **Foam:** grows where crests fold (Jacobian below threshold), then decays. Thresholds are normalised per cascade and set per Beaufort force. It's drawn with a lacy cellular pattern and contact foam around rocks and the buoy.
 - **Surface:** a CDLOD quadtree mesh with geomorphing. GGX sun glitter gets rougher with distance, and crests show subsurface scattering.
 - **Reflection and refraction (screen space):**
@@ -47,8 +47,15 @@ Drag upward and the camera sinks smoothly through the surface, past the waterlin
   - Light from below is absorbed along that refracted path, so shallows read turquoise and deep water keeps its own colour. Deeper and rougher water also blurs what's below, and on High and Ultra red, green and blue bend by slightly different amounts (dispersion).
 - **Boat:** the patrol boat from [Rig & Motion Lab](https://dstewart3919.github.io/rig-motion-lab/), loaded from its compressed glTF with the same materials: tri-planar gelcoat, the photo-textured deck, carbon, chrome and tinted glass. The jet nozzles are skinned bones that swing as you steer. The hull floats on cell buoyancy from [roll-pit](https://github.com/dstewart3919/roll-pit): 28 columns are ray-cast through the hull mesh at load. Each one feels the real wave height under it, read back from the GPU, plus damping. On top of that sit hull drag, planing lift that raises the bow as speed builds, jet thrust that only bites while the stern is wet, and a planing-hull roll moment that leans the boat into turns. It bounces off rocks and the buoy, and it rights itself if it capsizes. The touch stick and hold buttons follow roll-pit's controls.
 - **Wake:** an iWave height field (Tessendorf) on a grid that follows the boat and scrolls by whole cells, so the wake stays put in the world. The hull pushes into it as a moving pressure patch shaped from the hull's own outline. The convolution kernel is built for deep-water dispersion down to a few cells and stays stable once truncated, so a feathered V spreads behind the boat. Foam comes only from water the boat actually works: jet wash that scales with thrust and speed, the bow wave along the hull, hard slams, and wake crests tall or steep enough to break. An idling or drifting hull leaves the sea clean. Thick white water collapses within a few metres and leaves a thin, lacy trail that fades over several seconds. Bow and jet spray are GPU particles. The ocean mesh, its normals, the foam, the waterline lens and the boat's wet line all read the wake, and the ocean is clipped inside the hull so the deck stays dry.
+- **Seabed:** the stacks stand on a sandy shelf 12 to 19 m down, shallow enough for sunlight to reach the bed and for the bed to be seen from just under the surface. A few hundred metres out it drops away to a 50 m basin. The camera rests on the bed instead of passing through it.
+- **Caustics on the bed and rocks:**
+  - Each frame the wave simulation also writes the second derivatives of the surface (its curvature) for the 68 m and 9.4 m wave layers, with mip maps.
+  - A ray entering the water lands to one side of where it was heading, by an amount that grows with the surface's slope and with depth. Light through a patch of surface is therefore squeezed or spread by the determinant of 1 + s·(curvature), where s grows with depth. Bright lines form where that determinant nears zero.
+  - Only waves long enough to still be focusing at a given depth draw the pattern; shorter ones have already crossed over and spread into an even glow. The cut-off wavelength grows in proportion to depth, and the mip levels do that filtering. So the cells are hand-sized in the shallows and metres across on the deeper bed, as in real water.
+  - Each lit point steps back along the bent ray to the patch of surface its light came through, which pinches the lines into a web. Red, green and blue focus at slightly different depths, which leaves faint colour fringes. Scattering softens the pattern with depth.
+  - The pattern is also visible from above, through the refracting surface.
 - **Spray:** GPU particles that launch where crests break and drift with the wind.
-- **Underwater:** Snell's window, with the hull and rocks above the surface traced through it. Outside the window, the underside of the surface is a mirror (total internal reflection) that shows the seabed, rocks and hull, dimmed by the water along the way. Also caustics from surface curvature, half-resolution light shafts, and drifting particles and bubbles when you dive.
+- **Underwater:** Snell's window, with the hull and rocks above the surface traced through it. Outside the window, the underside of the surface is a mirror (total internal reflection) that shows the seabed, rocks and hull, dimmed by the water along the way. Also half-resolution light shafts, and drifting particles and bubbles when you dive. The **Underwater** view looks slightly down, so the lit bed is in frame.
 - **Waterline:** a virtual lens plane sits 0.9 m ahead of the camera. A per-pixel above/below mask drives a meniscus band that refracts and magnifies the image, adds a slight colour split, and leaves droplets on the lens after you surface.
 - **Post:** bloom, ACES tonemapping, auto exposure from an async GPU readback, and dynamic resolution when frames run slow.
 
@@ -56,11 +63,12 @@ Drag upward and the camera sinks smoothly through the surface, past the waterlin
 
 The same page runs on phones and high-end PCs. Phones get cheaper versions of the same techniques, not a different look, and the quality menu still lets any device pick any level.
 
-- **FFT:** mixed-radix Stockham passes (radix 4, plus one radix-2 pass when needed). That's 8 passes per frame instead of 14–16. Phones run them in half floats, which halves the memory traffic of every pass; the waves come out the same.
+- **FFT:** mixed-radix Stockham passes (radix 4, plus one radix-2 pass when needed). That's 8 passes per frame instead of 14–16.
 - **Fewer WebGL calls:** a state cache skips program, VAO and texture binds that are already in place, and uniforms whose values haven't changed. Sampler units are set once at link time, and the textures most shaders read each frame (wave maps, caustics, sky) sit on the same unit in every program. A frame went from about 850 calls to about 410, which matters most on phones, where each call costs real CPU time.
 - **Fewer full-screen passes:** atmospheric haze is applied by each surface shader to its own pixels. The composite pass now runs only when the camera is at or under the water, instead of every frame. The sky is drawn after the scenery on the far plane, so its clouds are only computed where they're visible.
 - **Render targets:**
-  - Passes that redraw their whole target call `invalidateFramebuffer` first. Phone GPUs render in tiles and would otherwise read the old pixels back from memory; desktop GPUs ignore the hint.
+  - Full-screen passes that redraw their whole target clear it first on GPUs that render in tiles (phones, Apple silicon). A tile GPU would otherwise read the old pixels back from memory; a clear costs it nothing.
+  - `invalidateFramebuffer` is the hint made for this, but it isn't used anywhere. Safari 18 has a bug that throws away what a pass drew after it ([WebKit bug 280799](https://bugs.webkit.org/show_bug.cgi?id=280799)), and the sea came out flat on iPhones while the wave simulation used that hint.
   - The refraction copy and the bloom chain use packed `R11F_G11F_B10F` floats, which is half the traffic of RGBA16F. The scene and composite keep RGBA16F for clean gradients.
 - **Detail where it can be seen:**
   - The ocean skips its refraction lookups where the water underneath is too deep to see through, and the seabed isn't shaded where the ocean won't sample it.
@@ -70,7 +78,7 @@ The same page runs on phones and high-end PCs. Phones get cheaper versions of th
   - Rock bump noise fades out past 90–170 m.
   - The finest foam layers fade to their average with distance, where they would only shimmer, and aren't computed past that.
   - The boat's waterline is computed per vertex instead of per pixel.
-- **Wake:** low and medium step it at 30 Hz, and phones store it in half floats.
+- **Wake:** low and medium step it at 30 Hz.
 - **Reflection trace:**
   - A tiny pass records, for each 8-pixel column of the screen, the band of screen height where anything stands above the water. Water whose column holds nothing (open sea) skips the trace outright, and every other ray is marched only across that band.
   - The trace also skips pixels where the reflection is too faint to matter (looking down at the water, or under foam), and never steps finer than 3 pixels.
@@ -81,6 +89,10 @@ The same page runs on phones and high-end PCs. Phones get cheaper versions of th
 - **CPU:**
   - The GPU readback buffer avoids Chrome's unused shadow copy, so there are no per-frame copies or warnings.
   - There's no forced mid-frame flush.
+- **Wave self-check:**
+  - Every readback from the GPU also carries the rms height of the wave layers as the GPU actually produced them. The spectrum is scaled so the two large layers have an rms of a quarter of the significant wave height.
+  - If they stay far below that for about a second, the simulation isn't working on that GPU. It's then rebuilt on a more conservative path instead of being left as a flat sea: first the plain radix-2 FFT with no tile clears, then the other float format (half floats instead of full, or the reverse).
+  - The frame-rate readout shows "safe wave sim 1" or "2" while a fallback is active, and "wave sim failed on this GPU" if neither brings the waves back.
 - **Profiler:** open the page with `?prof`, for example `index.html?prof`, to see the GPU time of each pass on the device itself. It synchronises after every pass, so frames run slower while it's on; use the numbers to compare passes.
 
 ## Tuning
