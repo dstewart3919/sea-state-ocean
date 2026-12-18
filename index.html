@@ -620,6 +620,11 @@ uniform highp sampler2DArray uDeriv;
 uniform sampler2D uOpaque;
 uniform sampler2D uOpaqueDepth;
 uniform sampler2D uOpaqueBlur;
+uniform sampler2D uMir;      // the boat drawn mirrored in the water plane, alpha = coverage
+uniform float uMirOn;
+uniform sampler2D uHull;     // the hull's underwater part, alpha = coverage, and its depth
+uniform sampler2D uHullD;
+uniform float uHullOn;
 uniform sampler2D uSkyline;
 uniform sampler2D uEnv;
 uniform vec3 uCam;
@@ -894,6 +899,18 @@ void main(){
         refl = mix(refl, max((sceneCol(h.xy, lod) - hz * ha) / max(1.0 - ha, 0.2), 0.0), h.z);
       }
     }
+    if (uMirOn > 0.5 && Ry > 0.0) {
+      // The boat's planar reflection, shifted by how the waves tilt the surface: a tilt moves the reflected ray
+      // sideways by about the tilt times the distance to the boat's image, here taken as 3 m.
+      vec2 tilt = n.xz;
+      vec2 muv = suv + vec2(dot(tilt, uRight.xz), -dot(tilt, normalize(uFwd.xz))) * 3.0 / (dist * 2.0 * uTan);
+      vec4 m = textureLod(uMir, muv, 0.0);
+      if (m.a > 0.0) {
+        float ha = 1.0 - exp(-dist * uHaze);
+        vec3 hz = textureLod(uAtmo, envUV(normalize(vec3(-V.x, 0.02, -V.z))), 0.0).rgb;
+        refl = mix(refl, max((m.rgb / m.a - hz * ha) / max(1.0 - ha, 0.2), 0.0), m.a);
+      }
+    }
     vec3 H = normalize(L + V);
     float NdL = max(dot(n, L), 0.0);
     float NdH = max(dot(n, H), 0.0);
@@ -939,15 +956,12 @@ void main(){
       // surface looks straight through instead, and one heading off screen eases back to straight through near the
       // edge rather than snapping there.
       vec3 Sp = viewPos(ruv, zs);
+      // Only something under the water and beyond this bit of water can be seen through it. An aim that lands on a rock
+      // above the surface, or on something nearer, looks straight through instead; one heading off screen eases back to
+      // straight through near the edge rather than snapping there. (Seen from above, the boat isn't in the scene copy
+      // at all, so the water beyond it never aims at the hull.)
       vec2 e = min(ruv, 1.0 - ruv);
-      // It must also lie beyond this bit of water. The hull's underwater part is nearer to the camera than the water
-      // just behind the boat on screen, and an aim that landed on it painted a dark patch on the water there, on
-      // whichever side of the boat faced away from the camera, so it swung round as the camera did.
       float w = Sp.y < vWorld.y + 0.2 && zs > zw + 0.3 ? smoothstep(0.0, 0.08, min(e.x, e.y)) : 0.0;
-      // Where the aim can't be used, the colour comes from straight behind the water, but the light is still dimmed
-      // along the refracted path to that depth (the straight path is far longer at a slant). Dimming along the straight
-      // path left a dark patch wherever the boat hid the refracted aim: on the water beyond the boat, so it swung
-      // round with the camera like a shadow.
       float straight = max(zs0 - zw, 0.0) * dist / zw;
       float thick = mix(min(straight, max(vWorld.y - viewPos(suv, zs0).y, 0.0) / cy), length(Sp - vWorld), w);
       ruv = mix(suv, ruv, w);
@@ -960,6 +974,16 @@ void main(){
         vec2 off = ruv - suv;
         sc = vec3(sceneCol(suv + off * 0.985, lod).r, sceneCol(ruv, lod).g, sceneCol(suv + off * 1.015, lod).b);
       } else sc = sceneCol(ruv, lod);
+      if (uHullOn > 0.5) {
+        // the hull, where it lies straight behind this bit of water
+        vec4 hc = textureLod(uHull, suv, 0.0);
+        float zh = linDepth(textureLod(uHullD, suv, 0.0).r, uNear, uFar);
+        if (hc.a > 0.0 && zh > zw && zh < zs + 0.5) {
+          float th = (zh - zw) * dist / zw;
+          sc = mix(sc, hc.rgb / hc.a, hc.a);
+          thick = mix(thick, th, hc.a);
+        }
+      }
       vec3 Tr = exp(-uSigmaT * thick) * (1.0 - smoothstep(4.5, 9.0, viewOD));
       body = sc * Tr + body * (1.0 - Tr);
       bedC = sc; bedT = Tr.g;
@@ -1799,6 +1823,7 @@ layout(location = 5) in vec4 aDet;
 uniform mat4 uVP;
 uniform mat4 uModel;
 uniform mat4 uBones[4];
+uniform vec2 uMirror;   // x: 1 = draw the boat's reflection (flipped about the water plane y = uMirror.y), 2 = its underwater part only
 out vec3 vP;
 out vec3 vN;
 out vec4 vCol;
@@ -1815,6 +1840,7 @@ void main(){
   vN = mat3(uModel) * (mat3(Bm) * aNor);
   vCol = aCol; vUV = aUV; vDet = aDet; vOP = aPos; vON = aNor;
   vWL = waterHeight(wp.xz) + wakeAt(wp.xz).x;   // per vertex: waves are far longer than the hull's triangles
+  if (uMirror.x > 0.5 && uMirror.x < 1.5) wp.y = 2.0 * uMirror.y - wp.y;
   gl_Position = uVP * wp;
 }`;
 const FS_BOAT = `
@@ -1826,6 +1852,7 @@ in vec4 vDet;
 in vec3 vOP;
 in vec3 vON;
 in float vWL;
+uniform vec2 uMirror;
 uniform int uMat;
 uniform int uTri;
 uniform int uHasBase;
@@ -1885,6 +1912,8 @@ void main(){
       N = normalize(mat3(T * im, B * im, N) * tn);
     }
   }
+  if (uMirror.x > 0.5 && uMirror.x < 1.5 && vP.y < vWL) discard;   // only what's above the water is mirrored in it
+  if (uMirror.x > 1.5 && vP.y > vWL + 0.05) discard;                // and only what's below it is seen through it
   if (!gl_FrontFacing) N = -N;
   float wl = vWL;
   float depth = wl - vP.y;
@@ -2231,8 +2260,8 @@ env.fbo = fbo([env.tex, env.atmo]);
 let RT = null;
 function freeRT() {
   if (!RT) return;
-  [RT.hdr, RT.depth, RT.copyC, RT.copyD, RT.blur, RT.skyl, RT.comp, RT.rays, ...RT.bloom.map((b) => b.tex)].forEach((t) => gl.deleteTexture(t));
-  [RT.sceneFbo, RT.copyFbo, RT.blurFbo, RT.skylFbo, RT.compFbo, RT.partFbo, RT.raysFbo, ...RT.bloom.map((b) => b.fbo)].forEach((f) => gl.deleteFramebuffer(f));
+  [RT.hdr, RT.depth, RT.copyC, RT.copyD, RT.mir, RT.mirD, RT.hull, RT.hullD, RT.blur, RT.skyl, RT.comp, RT.rays, ...RT.bloom.map((b) => b.tex)].forEach((t) => gl.deleteTexture(t));
+  [RT.sceneFbo, RT.copyFbo, RT.mirFbo, RT.hullFbo, RT.blurFbo, RT.skylFbo, RT.compFbo, RT.partFbo, RT.raysFbo, ...RT.bloom.map((b) => b.fbo)].forEach((f) => gl.deleteFramebuffer(f));
 }
 function allocRT(w, h) {
   freeRT();
@@ -2247,7 +2276,9 @@ function allocRT(w, h) {
   // some drivers can only build mips of packed floats on the CPU.
   const blur = tex2D(rw, rh, gl.RGBA16F, { levels: Math.min(5, Math.floor(Math.log2(Math.max(rw, rh))) + 1) });
   const sw = Math.ceil(w / 8), skyl = tex2D(sw, 1, gl.RGBA16F);
-  RT = { w, h, hdr, depth, copyC, copyD, blur, skyl, sw, comp, bloom, rays, rw, rh, raysFbo: fbo([rays]), blurFbo: fbo([blur]), skylFbo: fbo([skyl]), sceneFbo: fbo([hdr], depth), copyFbo: fbo([copyC], copyD), compFbo: fbo([comp]), partFbo: fbo([comp], depth) };
+  // the boat's mirror image in the water (half resolution; alpha marks where the boat is)
+  const mir = tex2D(rw, rh, gl.RGBA16F), mirD = depthTex(rw, rh), hull = tex2D(rw, rh, gl.RGBA16F), hullD = depthTex(rw, rh);
+  RT = { w, h, hdr, depth, copyC, copyD, mir, mirD, mirFbo: fbo([mir], mirD), hull, hullD, hullFbo: fbo([hull], hullD), blur, skyl, sw, comp, bloom, rays, rw, rh, raysFbo: fbo([rays]), blurFbo: fbo([blur]), skylFbo: fbo([skyl]), sceneFbo: fbo([hdr], depth), copyFbo: fbo([copyC], copyD), compFbo: fbo([comp]), partFbo: fbo([comp], depth) };
 }
 
 const RBW = 44;
@@ -2938,10 +2969,11 @@ function boatUpdate(dt) {
   B.cells.forEach((c, i) => { const p = boatPoint([c.x, c.yb, c.z]); B.query[i * 2] = p[0] + B.v[0] * la; B.query[i * 2 + 1] = p[2] + B.v[2] * la; });
   boatMatrices();
 }
-function drawBoat(glass) {
+function drawBoat(glass, mirror) {
   const B = BOAT;
   use(P.boat, F);
-  use(P.boat, { uModel: B.M, uBones: B.bones, uRot: B.rot });
+  // mirror: a number = draw the reflection about that water height; 'under' = only the part under the water
+  use(P.boat, { uModel: B.M, uBones: B.bones, uRot: B.rot, uMirror: mirror === 'under' ? [2, 0] : typeof mirror === 'number' ? [1, mirror] : [0, 0] });
   for (const pr of B.prims) {
     if (pr.blend !== glass) continue;
     use(P.boat, { uMat: pr.mat, uTri: pr.tri, uHasBase: pr.base ? 1 : 0, uHasNorm: pr.norm ? 1 : 0, uBaseTex: pr.base || white1, uNormTex: pr.norm || white1,
@@ -3194,8 +3226,14 @@ function render(dt) {
   // the buried lower half of every rock (drawn the other way round, those hidden rock pixels all get shaded).
   const bp = BOAT.pos, by = 1.4 * SP.Hs + 2;
   const boatVis = BOAT.ready && boxVisible(planes, bp[0] - 6.5, bp[1] - 6.5, bp[2] - 6.5, bp[0] + 6.5, bp[1] + 6.5, bp[2] + 6.5);
+  // Seen from above, the boat is drawn after the scene copy that the water looks through and traces reflections in,
+  // and its reflection comes from a mirrored drawing of it (a planar reflection) instead of the screen-space trace.
+  // With the boat in that copy, water just beyond it on screen aimed its refraction at the hull and the trace could
+  // only find the parts of the boat that were on screen, which drew a ghost of the boat on the far side of it that
+  // turned with the camera. Under water the boat stays in the copy, which is how it's seen through Snell's window.
+  const boatLate = wl === 0;
   pm('boat');
-  if (boatVis) drawBoat(false);
+  if (boatVis && !boatLate) drawBoat(false);
   pm('opaque');
   use(P.opaque, F);
   use(P.opaque, { uMode: 1, uDetail: wl !== 0 ? 1 : 0 }); drawParts(seabed, planes);
@@ -3212,17 +3250,41 @@ function render(dt) {
 
   gl.bindFramebuffer(gl.READ_FRAMEBUFFER, RT.sceneFbo); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, RT.copyFbo);
   gl.blitFramebuffer(0, 0, RT.w, RT.h, 0, 0, RT.w, RT.h, gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT, gl.NEAREST);
+  // The hull below the waterline is drawn into a layer of its own, which the water shows it through. Put in the
+  // scene copy instead, the water just beyond the boat aimed its refraction at it and drew a ghost of the hull there.
+  let hullOn = 0;
+  if (boatVis && boatLate) {
+    bindNew(RT.hullFbo, RT.rw, RT.rh);
+    gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]); gl.clearBufferfv(gl.DEPTH, 0, ONE1);
+    drawBoat(false, 'under');
+    hullOn = 1;
+  }
   bindNew(RT.blurFbo, RT.rw, RT.rh);
   use(P.down, { uSrc: RT.copyC, uTexel: [1 / RT.w, 1 / RT.h], uKaris: 0 }); tri();
   bindTex(gl.TEXTURE_2D, RT.blur); gl.generateMipmap(gl.TEXTURE_2D);
   if (Q.ssr[0] > 0) { bind(RT.skylFbo, RT.sw, 1); use(P.skyline, F); use(P.skyline, { uDepth: RT.copyD }); tri(); }
+  let mirOn = 0;
+  if (boatVis && boatLate) {
+    pm('boat');
+    bind(RT.sceneFbo, RT.w, RT.h);
+    drawBoat(false);
+    // the mirror image, about the mean water height under the hull
+    const wh = BOAT.wh, my = wh.length ? wh.reduce((a, b) => a + b, 0) / wh.length : 0;
+    if (S.cam.y > my + 0.05) {
+      bindNew(RT.mirFbo, RT.rw, RT.rh);
+      gl.clearBufferfv(gl.COLOR, 0, [0, 0, 0, 0]); gl.clearBufferfv(gl.DEPTH, 0, ONE1);
+      drawBoat(false, my);
+      mirOn = 1;
+    }
+    pm('ocean');
+  }
 
   /* ocean */
   pm('ocean');
   bind(RT.sceneFbo, RT.w, RT.h);
   selectOcean(F.uCam, planes, 1.3 * SP.Hs + 2);
   use(P.ocean, F);
-  use(P.ocean, { uOpaque: RT.copyC, uOpaqueDepth: RT.copyD, uOpaqueBlur: RT.blur, uSkyline: RT.skyl, uMorph: MORPH });
+  use(P.ocean, { uOpaque: RT.copyC, uOpaqueDepth: RT.copyD, uOpaqueBlur: RT.blur, uSkyline: RT.skyl, uMorph: MORPH, uMir: RT.mir, uMirOn: mirOn, uHull: RT.hull, uHullD: RT.hullD, uHullOn: hullOn });
   bindVAO(oceanVao);
   gl.drawElementsInstanced(gl.TRIANGLES, gridCount, gl.UNSIGNED_SHORT, 0, instCount);
 
